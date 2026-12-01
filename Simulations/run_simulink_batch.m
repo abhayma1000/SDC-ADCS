@@ -1,7 +1,10 @@
-function run_simulink_batch(paramsFile, outFile, noiseProfileFile)
+function run_simulink_batch(paramsFile, outFile, noiseProfileFile, fastMode)
 
 if nargin < 3
     noiseProfileFile = fullfile(fileparts(mfilename('fullpath')), 'noise_profile.json');
+end
+if nargin < 4
+    fastMode = false;
 end
 
 params = jsondecode(fileread(paramsFile));
@@ -41,28 +44,30 @@ for k = 1:numel(sensor_names)
 end
 
 gyroBlk = mission.mdl + "/Embedded Computer/Sensors/Create Gyro/Three-axis Gyroscope";
-try
+g = struct();
+if isfield(noise.sensors, 'gyro')
     g = noise.sensors.gyro;
-
-    if isfield(g, 'bias') && noiseFieldActive(g.bias.value)
-        set_param(gyroBlk, 'g_bias', mat2str(repmat(g.bias.value, 1, 3)));
-    else
-        set_param(gyroBlk, 'g_bias', mat2str([0 0 0]));
-    end
-
-    if isfield(g, 'white_noise') && noiseFieldActive(g.white_noise.std_dev)
-        set_param(gyroBlk, 'g_pow', mat2str(repmat(g.white_noise.std_dev^2, 1, 3)));
-        set_param(gyroBlk, 'g_rand', 'on');
-    else
-        set_param(gyroBlk, 'g_rand', 'off');
-    end
-catch ME
-    warning('run_simulink_batch:gyroNoise', ...
-        'Could not apply gyro noise settings to %s -- leaving block as-is. %s', ...
-        gyroBlk, ME.message);
+end
+gyroBiasRadPerSec = 0;
+gyroNoiseStdRadPerSec = 0;
+if isfield(g, 'bias') && isfield(g.bias, 'value') && noiseFieldActive(g.bias.value)
+    gyroBiasRadPerSec = deg2rad(g.bias.value);
+end
+if isfield(g, 'white_noise') && isfield(g.white_noise, 'std_dev') && ...
+        noiseFieldActive(g.white_noise.std_dev)
+    gyroNoiseStdRadPerSec = deg2rad(g.white_noise.std_dev);
+end
+set_param(gyroBlk, ...
+    'g_bias', mat2str(repmat(gyroBiasRadPerSec, 1, 3)), ...
+    'g_pow', mat2str(repmat(gyroNoiseStdRadPerSec^2, 1, 3)));
+if gyroNoiseStdRadPerSec > 0
+    set_param(gyroBlk, 'g_rand', 'on');
+else
+    set_param(gyroBlk, 'g_rand', 'off');
 end
 
 applySensorNoise(mission, noise);
+disableGeomagCacheZeroCrossings(mission.mdl);
 
 mission.Satellite.blk = mission.mdl + "/Dynamics/Spacecraft Dynamics";
 mission.Satellite.SemiMajorAxis  = params.semi_major_axis_m;
@@ -107,29 +112,84 @@ set_param(mission.Satellite.blk, ...
     "attitude",       mat2str(mission.Satellite.q0), ...
     "attitudeRate",   mat2str(mission.Satellite.pqr));
 
+if fastMode
+    gravityModel = "Point-mass";
+    gravityDegree = "2";
+    useEOPs = "off";
+    simulationMode = "normal";
+    solverName = "ode15s";
+    zeroCrossAlgorithm = "Adaptive";
+    ignoredZeroCrossingDiagnostic = "warning";
+    relativeTolerance = "1e-2";
+    absoluteTolerance = "1e-3";
+    maximumStep = "1.0";
+    minimumStep = "0.0002";
+    eopBlocks = find_system(mission.mdl, "LookUnderMasks", "all", ...
+        "FollowLinks", "on", "BlockType", "EOParameters");
+    for k = 1:numel(eopBlocks)
+        set_param(eopBlocks{k}, "action", "None");
+    end
+    set_param(mission.mdl + "/Embedded Computer/Navigation", "Commented", "on");
+    set_param(mission.mdl + "/Embedded Computer/To Workspace1", "Commented", "on");
+else
+    gravityModel = "Spherical harmonics";
+    gravityDegree = "120";
+    if isfield(params, 'gravity_degree')
+        requestedDegree = params.gravity_degree;
+        if ~isnumeric(requestedDegree) || ~isscalar(requestedDegree) || ...
+                ~isfinite(requestedDegree) || requestedDegree ~= fix(requestedDegree) || ...
+                requestedDegree < 2 || requestedDegree > 120
+            error('run_simulink_batch:gravityDegree', ...
+                'gravity_degree must be an integer from 2 through 120.');
+        end
+        gravityDegree = string(requestedDegree);
+    end
+    useEOPs = "on";
+    simulationMode = "normal";
+    solverName = "VariableStepAuto";
+    relativeTolerance = "0.5e-5";
+    absoluteTolerance = "1e-5";
+    maximumStep = "0.1";
+    minimumStep = "0.0001";
+    zeroCrossAlgorithm = "Adaptive";
+    ignoredZeroCrossingDiagnostic = "warning";
+    eopBlocks = find_system(mission.mdl, "LookUnderMasks", "all", ...
+        "FollowLinks", "on", "BlockType", "EOParameters");
+    for k = 1:numel(eopBlocks)
+        set_param(eopBlocks{k}, "action", "None");
+    end
+
+end
+
 set_param(mission.Satellite.blk, ...
-    "gravityModel", "Spherical Harmonics", ...
+    "gravityModel", gravityModel, ...
     "earthSH",      "EGM2008", ...
-    "shDegree",     "120", ...
-    "useEOPs",      "on", ...
+    "shDegree",     gravityDegree, ...
+    "useEOPs",      useEOPs, ...
     "eopFile",      "aeroiersdata.mat");
 
 set_param(mission.Satellite.blk, "useGravGrad", "on");
 
 set_param(mission.mdl, ...
+    "SimulationMode", simulationMode, ...
     "SolverType", "Variable-step", ...
-    "SolverName", "VariableStepAuto", ...
-    "RelTol",     "0.5e-5", ...
-    "AbsTol",     "1e-5", ...
-    "MaxStep",    "0.1", ...
-    "MinStep",    "0.01", ...
+    "SolverName", solverName, ...
+    "RelTol",     relativeTolerance, ...
+    "AbsTol",     absoluteTolerance, ...
+    "MaxStep",    maximumStep, ...
+    "MinStep",    minimumStep, ...
+    "ZeroCrossAlgorithm", zeroCrossAlgorithm, ...
+    "IgnoredZcDiagnostic", ignoredZeroCrossingDiagnostic, ...
     "StopTime",   string(seconds(mission.Duration)));
 
 set_param(mission.mdl, ...
     "SaveOutput", "on", ...
     "OutputSaveName", "yout", ...
     "SaveFormat", "Dataset", ...
-    "DatasetSignalFormat", "timetable");
+    "DatasetSignalFormat", "timetable", ...
+    "VisualizeSimOutput", "off", ...
+    "SignalLogging", "off", ...
+    "DSMLogging", "off");
 
 base_vars = {'mission', 'w_earth', 'pod_kf_initial_P', 'nav_mekf_initial_P', ...
     'R_mag', 'R_sun', 'clock_drift_rate', 'mass', 'inertia_tensor', 'initial_q_IB'};
@@ -145,37 +205,60 @@ tout = mission.SimOutput.tout;
 yout = mission.SimOutput.yout;
 orbit_params = params;
 
-nav_mekf_time         = mission.SimOutput.navigation.nav_mekf.mekf.state.Time;
-nav_mekf_state        = squeeze(mission.SimOutput.navigation.nav_mekf.mekf.state.Data)';
-nav_mekf_P            = squeeze(mission.SimOutput.navigation.nav_mekf.mekf.P.Data);
-
-nav_rawdog_triad_time  = mission.SimOutput.navigation.nav_mekf.rawdog_triad.state.Time;
-nav_rawdog_triad_state = squeeze(mission.SimOutput.navigation.nav_mekf.rawdog_triad.state.Data)';
-nav_rawdog_triad_P     = squeeze(mission.SimOutput.navigation.nav_mekf.rawdog_triad.P.Data);
-
-nav_rawdog_prop_time   = mission.SimOutput.navigation.nav_mekf.rawdog_prop.state.Time;
-nav_rawdog_prop_state  = squeeze(mission.SimOutput.navigation.nav_mekf.rawdog_prop.state.Data)';
-nav_rawdog_prop_P      = squeeze(mission.SimOutput.navigation.nav_mekf.rawdog_prop.P.Data);
-
-nav_od_kf_time         = mission.SimOutput.navigation.od_kf.state.Time;
-nav_od_kf_state        = squeeze(mission.SimOutput.navigation.od_kf.state.Data)';
-nav_od_kf_P            = squeeze(mission.SimOutput.navigation.od_kf.P.Data);
-
 [outDir, ~, ~] = fileparts(outFile);
 if ~isempty(outDir) && ~exist(outDir, 'dir')
     mkdir(outDir);
 end
 
-save(outFile, 'tout', 'yout', 'orbit_params', ...
-    'nav_mekf_time', 'nav_mekf_state', 'nav_mekf_P', ...
-    'nav_rawdog_triad_time', 'nav_rawdog_triad_state', 'nav_rawdog_triad_P', ...
-    'nav_rawdog_prop_time', 'nav_rawdog_prop_state', 'nav_rawdog_prop_P', ...
-    'nav_od_kf_time', 'nav_od_kf_state', 'nav_od_kf_P', ...
-    '-v7.3');
+if fastMode
+    save(outFile, 'tout', 'yout', 'orbit_params', '-v7.3');
+else
+    nav_mekf_time         = mission.SimOutput.navigation.nav_mekf.mekf.state.Time;
+    nav_mekf_state        = squeeze(mission.SimOutput.navigation.nav_mekf.mekf.state.Data)';
+    nav_mekf_P            = squeeze(mission.SimOutput.navigation.nav_mekf.mekf.P.Data);
+
+    nav_rawdog_triad_time  = mission.SimOutput.navigation.nav_mekf.rawdog_triad.state.Time;
+    nav_rawdog_triad_state = squeeze(mission.SimOutput.navigation.nav_mekf.rawdog_triad.state.Data)';
+    nav_rawdog_triad_P     = squeeze(mission.SimOutput.navigation.nav_mekf.rawdog_triad.P.Data);
+
+    nav_rawdog_prop_time   = mission.SimOutput.navigation.nav_mekf.rawdog_prop.state.Time;
+    nav_rawdog_prop_state  = squeeze(mission.SimOutput.navigation.nav_mekf.rawdog_prop.state.Data)';
+    nav_rawdog_prop_P      = squeeze(mission.SimOutput.navigation.nav_mekf.rawdog_prop.P.Data);
+
+    nav_od_kf_time         = mission.SimOutput.navigation.od_kf.state.Time;
+    nav_od_kf_state        = squeeze(mission.SimOutput.navigation.od_kf.state.Data)';
+    nav_od_kf_P            = squeeze(mission.SimOutput.navigation.od_kf.P.Data);
+
+    save(outFile, 'tout', 'yout', 'orbit_params', ...
+        'nav_mekf_time', 'nav_mekf_state', 'nav_mekf_P', ...
+        'nav_rawdog_triad_time', 'nav_rawdog_triad_state', 'nav_rawdog_triad_P', ...
+        'nav_rawdog_prop_time', 'nav_rawdog_prop_state', 'nav_rawdog_prop_P', ...
+        'nav_od_kf_time', 'nav_od_kf_state', 'nav_od_kf_P', ...
+        '-v7.3');
+end
 
 fprintf('Saved results for "%s" to %s\n', params.name, outFile);
 
 close_system(mission.mdl, 0);
 evalin('base', ['clear ' strjoin(base_vars, ' ') ' ' strjoin(cellstr(noise_var_names), ' ') ';']);
 
+end
+
+function disableGeomagCacheZeroCrossings(model)
+blocks = find_system(model, "LookUnderMasks", "all", ...
+    "FollowLinks", "on", "BlockType", "RelationalOperator");
+isGeomagCacheBlock = contains(blocks, "World Magnetic Model") & ...
+    contains(blocks, "geomag") & ...
+    (contains(blocks, "Has longitude changed") | ...
+     contains(blocks, "Has altitude or latitude changed"));
+blocks = blocks(isGeomagCacheBlock);
+
+if isempty(blocks)
+    error('run_simulink_batch:geomagCacheBlocksNotFound', ...
+        'Could not find the World Magnetic Model coordinate-cache comparison blocks.');
+end
+
+for k = 1:numel(blocks)
+    set_param(blocks{k}, "ZeroCross", "off");
+end
 end

@@ -25,6 +25,7 @@ def run_one_orbit(
     index: int,
     out_path: Path,
     noise_profile_path: Path,
+    fast: bool,
 ) -> bool:
     name = orbit.get("name", f"orbit_{index}")
 
@@ -35,7 +36,7 @@ def run_one_orbit(
     matlab_cmd = (
         f"try; "
         f"run_simulink_batch('{param_path.as_posix()}', '{out_path.as_posix()}', "
-        f"'{noise_profile_path.as_posix()}'); "
+        f"'{noise_profile_path.as_posix()}', {str(fast).lower()}); "
         f"catch e; disp(getReport(e)); exit(1); end; "
         f"exit(0);"
     )
@@ -89,6 +90,14 @@ def main():
             "(default: noise_profile.json inside --sims-dir)"
         ),
     )
+    parser.add_argument(
+        "--fast",
+        action="store_true",
+        help=(
+            "Use reduced simulation fidelity (point-mass gravity, EOPs off, "
+            "looser tolerances, and no navigation estimators or their outputs)"
+        ),
+    )
     args = parser.parse_args()
 
     sims_dir = args.sims_dir.resolve()
@@ -121,8 +130,17 @@ def main():
             print(f"[{i+1}/{len(orbits)}] {name}: already exists, skipping")
             continue
 
-        print(f"[{i+1}/{len(orbits)}] {name}: running...")
-        ok = run_one_orbit(args.matlab, sims_dir, orbit, i, out_path, noise_profile_path)
+        mode = " (fast mode)" if args.fast else ""
+        print(f"[{i+1}/{len(orbits)}] {name}: running{mode}...", flush=True)
+        ok = run_one_orbit(
+            args.matlab,
+            sims_dir,
+            orbit,
+            i,
+            out_path,
+            noise_profile_path,
+            args.fast,
+        )
 
         if ok:
             print(f"    -> saved {out_path}")
